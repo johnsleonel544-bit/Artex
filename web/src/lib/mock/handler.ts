@@ -1229,7 +1229,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       ids: text ? mockTasks.filter((task) => foldText(task.goal).includes(text)).map((task) => task.id) : [],
     };
   }
-  if (path === "/tasks" && m === "POST") {
+  if ((path === "/tasks" || path === "/tasks/with-budget") && m === "POST") {
     let suffix = 1;
     while (mockTasks.some((item) => item.id === `t-new-${suffix}`)) suffix++;
     const id = `t-new-${suffix}`;
