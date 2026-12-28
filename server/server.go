@@ -29,6 +29,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/archivestore"
+	"github.com/Autumn-27/artex/bugbounty"
 	"github.com/Autumn-27/artex/cvss"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
@@ -73,6 +74,7 @@ type Server struct {
 	isolation     IsolationStatus
 	sandboxMode   string
 	sandboxClient SandboxClient // result of the startup isolation self-test (isolation.go); zero when not run
+	bugbounty     *bugbounty.Engine
 
 	chatBridges *chatBridgeRunner // inbound chat bridges (issue #5); nil without PostgreSQL
 
@@ -318,6 +320,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	s.initSetupToken()
 	s.loadPasswordVersion()
+	s.initBUGBOUNTY()
 	s.initSideQuestions()
 	s.startChunkUploadReaper()
 	// Circuit-breaker thresholds/cooldowns are hot parameters on the failure path; push the global retry policy to the Registry once at startup,
@@ -401,7 +404,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		domainReg := s.buildDomainReg()
 		wireTools(m.pg, domainReg, m.TrafficEnabled) // built-in tools table: filter per agent + override description/schema + inject defaults
 		seedPrompts(m.pg)                            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
-		warnBrokenSkills(s.skillDir)                 // surface skills whose frontmatter silently failed to parse
+		s.seedBUGBOUNTYTools()
+		warnBrokenSkills(s.skillDir) // surface skills whose frontmatter silently failed to parse
 		if err := s.seedDNSLog(); err != nil {
 			log.Printf("[tools] seed DNSLog failed: %v", err)
 		}
@@ -1145,6 +1149,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "GET /api/health", perm.Public, s.health)
 	s.handle(mux, "GET /api/ready", perm.Public, s.ready)
 	s.handle(mux, "GET /api/stats", perm.Authenticated, s.stats)
+	s.handle(mux, "GET /api/bug-bounty/dashboard", perm.Authenticated, s.pgBugBountyDashboard)
 	s.handle(mux, "GET /api/logs", perm.Authenticated, s.getLogs)
 	s.handle(mux, "GET /api/logs/history", perm.Authenticated, s.getLogsHistory)
 	s.handle(mux, "GET /api/logs/stream", perm.Authenticated, s.streamLogs)
