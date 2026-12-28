@@ -3099,5 +3099,7 @@
   "Heavy worker memory profile is no longer available. Switched to standard.": "Das Speicherprofil „Erhöht“ ist nicht mehr verfügbar. Es wurde auf „Standard“ umgestellt.",
   "Could not verify the worker memory profile. Switched to standard.": "Das Speicherprofil des Workers konnte nicht überprüft werden. Es wurde auf „Standard“ umgestellt.",
   "Task creation could not be confirmed. Check the task list before retrying.": "Die Erstellung der Aufgabe konnte nicht bestätigt werden. Prüfe die Aufgabenliste, bevor du es erneut versuchst.",
-  "The server did not confirm the heavy profile. Check the task list before retrying.": "Der Server hat das Profil „Erhöht“ nicht bestätigt. Prüfe die Aufgabenliste, bevor du es erneut versuchst."
+  "The server did not confirm the heavy profile. Check the task list before retrying.": "Der Server hat das Profil „Erhöht“ nicht bestätigt. Prüfe die Aufgabenliste, bevor du es erneut versuchst.",
+  "Delete {count} selected findings?": "{count} ausgewählte Funde löschen?",
+  "The selected findings will be permanently deleted and removed from the findings list, task findings tabs, and exploration graphs. This action cannot be undone.": "Die ausgewählten Funde werden dauerhaft gelöscht und aus der Fundeliste, den Funde-Tabs der Aufgaben und den Explorationsgraphen entfernt. Diese Aktion kann nicht rückgängig gemacht werden."
 }
