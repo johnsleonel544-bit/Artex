@@ -1729,17 +1729,17 @@ func (b *DockerBackend) ensureTaskCaptureAdmitted(ctx context.Context, taskID st
 	}
 	b.mu.Unlock()
 	var admitted taskAdmission
-	admittedTC, err := b.ensureTaskStateCaptureAdmitted(ctx, tc, scopeDomains, scopeCIDRs, denyRules, nil, capture, &admitted)
+	admittedTC, err := b.ensureTaskStateCaptureAdmitted(ctx, tc, scopeDomains, scopeCIDRs, denyRules, nil, capture, true, "", &admitted)
 	return admittedTC, admitted, err
 }
 
 // MCP callers pin a lifecycle epoch so a pause/delete cannot revive task resources.
-func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64) (*taskContainers, error) {
-	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, nil)
+func (b *DockerBackend) ensureTaskState(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, captureCA string) (*taskContainers, error) {
+	return b.ensureTaskStateCapture(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, capture, false, captureCA)
 }
 
-func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest) (*taskContainers, error) {
-	return b.ensureTaskStateCaptureAdmitted(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, capture, nil)
+func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, migrateWorker bool, captureCA string) (*taskContainers, error) {
+	return b.ensureTaskStateCaptureAdmitted(ctx, tc, scopeDomains, scopeCIDRs, denyRules, epoch, capture, migrateWorker, captureCA, nil)
 }
 
 func canonicalExtraHost(mapping string) string {
@@ -1795,7 +1795,7 @@ func workerKVMSpec(gid int) (devices []map[string]string, groups []string) {
 // through worker setup. When admitted is non-nil it fills the snapshot from
 // the final state before that hold is released, so no Kill can slip between
 // admission and the snapshot: a later Kill bumps the epoch past it.
-func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, admitted *taskAdmission) (*taskContainers, error) {
+func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *taskContainers, scopeDomains, scopeCIDRs []string, denyRules []DenyRule, epoch *uint64, capture *captureRequest, migrateWorker bool, captureCA string, admitted *taskAdmission) (*taskContainers, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
 	snapshot := func() (*taskContainers, error) {
@@ -1814,6 +1814,11 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 	b.mu.Unlock()
 	if !current {
 		return nil, fmt.Errorf("%w: task %s was stopped or deleted", ErrNotFound, tc.taskID)
+	}
+	if captureCA != "" {
+		if err := b.writeCaptureCA(tc.taskID, captureCA); err != nil {
+			return nil, fmt.Errorf("write capture CA: %w", err)
+		}
 	}
 
 	taskID := tc.taskID
@@ -1835,7 +1840,7 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 	}
 	// A worker without the capture CA mount (created before the runner had a
 	// capture upstream) cannot trust the recording CA: replace it.
-	if tc.capture && tc.workerID != "" && !tc.workerCapture {
+	if migrateWorker && tc.capture && tc.workerID != "" && !tc.workerCapture {
 		if err := b.removeContainer(ctx, tc.workerID); err != nil {
 			return nil, err
 		}
