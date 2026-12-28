@@ -116,7 +116,7 @@ It runs `python -m jepa_service.train --data /archive --out /data/jepa/model.saf
 docker compose -f docker-compose.yml -f docker-compose.jepa.yml run --rm jepa-train --resume /data/jepa/model.safetensors
 ```
 
-On an SELinux host that uses `docker-compose.selinux.yml`, the data directory carries a label private to the panel container, and the training job cannot read the archive.
+On an SELinux host that opts into `docker-compose.selinux.yml`, `./data` keeps a private `:Z` label while `./data/jepa` carries a shared `:z` label (and `jepa-train` mounts `/archive` with `:ro,z`) so `jepa-train` can read the archive without exposing panel-private data.
 
 **Reload.** The service loads the checkpoint at start. After training, either restart it:
 
