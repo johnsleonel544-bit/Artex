@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/gitpolicy"
 	"github.com/Autumn-27/artex/landlock"
 )
 
@@ -146,6 +147,10 @@ type taskContainers struct {
 	// reconcile a worker it never created.
 	workerLandlock  string
 	workerModeKnown bool
+	// workerGitEnv is the gitpolicy.Env fingerprint the worker container was
+	// created with, from its label (empty for a worker created before the label
+	// existed). A runner whose environment differs replaces the worker.
+	workerGitEnv    string
 	proxyID         string
 	netName         string
 	scopeHash       string
@@ -543,6 +548,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
 			tc.workerRecovered = true
 			tc.workerLandlock = c.Labels[LabelLandlock]
+			tc.workerGitEnv = c.Labels[LabelGitEnv]
 			tc.workerModeKnown = true
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
@@ -1843,13 +1849,11 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 		tc.workerExtraHosts = ""
 		tc.workerRecovered = false
 	}
-	// The policy mode is part of the worker's contract. A worker created under
-	// another mode - including one created before this runner recorded the mode,
-	// or the earlier of two runner restarts - may hold background processes and
-	// interactive tmux sessions the current mode would not allow, and its image
-	// may even predate the policy flag. Replace it; /workspace survives.
-	if tc.workerID != "" && tc.workerModeKnown && tc.workerLandlock != b.LandlockMode() {
-		log.Printf("[runner] task %s: replacing worker %s created with landlock=%q for configured %q", taskID, tc.workerID, tc.workerLandlock, b.LandlockMode())
+	// An adopted worker can predate either policy label. Replace it before
+	// reuse so existing processes cannot outlive a policy change.
+	gitEnv := gitpolicy.EnvFingerprint()
+	if tc.workerID != "" && tc.workerModeKnown && (tc.workerLandlock != b.LandlockMode() || tc.workerGitEnv != gitEnv) {
+		log.Printf("[runner] task %s: replacing worker %s created with landlock=%q git_env=%q for configured landlock=%q git_env=%q", taskID, tc.workerID, tc.workerLandlock, tc.workerGitEnv, b.LandlockMode(), gitEnv)
 		if err := b.removeContainer(ctx, tc.workerID); err != nil {
 			return nil, err
 		}
@@ -1857,6 +1861,7 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 		tc.workerExtraHosts = ""
 		tc.workerRecovered = false
 		tc.workerLandlock = ""
+		tc.workerGitEnv = ""
 	}
 
 	if tc.scopeHash == sh && tc.proxyExtraHosts == extraHostsHash {
@@ -2053,6 +2058,7 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 			"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix,
 			"PYTHONDONTWRITEBYTECODE=1",
 			"PYTHONNOUSERSITE=1",
+			"GIT_EXEC_PATH=" + gitpolicy.ExecPath,
 			"HTTP_PROXY=" + proxyURL,
 			"HTTPS_PROXY=" + proxyURL,
 			"ALL_PROXY=" + socksURL,
@@ -2070,12 +2076,13 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
 			"User":       fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
 			"WorkingDir": "/workspace",
-			"Env":        workerEnvList,
+			"Env":        append(workerEnvList, gitpolicy.Env()...),
 			"Labels": map[string]string{
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
 				LabelLandlock:  b.LandlockMode(),
+				LabelGitEnv:    gitEnv,
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -2144,6 +2151,7 @@ func (b *DockerBackend) ensureTaskStateCaptureAdmitted(ctx context.Context, tc *
 		tc.workerRecovered = false
 		tc.workerLandlock = b.LandlockMode()
 		tc.workerModeKnown = true
+		tc.workerGitEnv = gitEnv
 	}
 
 	return snapshot()
@@ -2583,6 +2591,21 @@ func (b *DockerBackend) execContainer(ctx context.Context, workerID string, req 
 		}
 		return ExecResponse{}, err
 	}
+	run := func(r ExecRequest) (ExecResponse, error) {
+		return b.execPrepared(ctx, workerID, r, cleanup, landlockMode, admit, setupStderr, setupTruncated)
+	}
+	if landlockMode == "" { // An administrator's MCP image has no Git supervisor.
+		return run(req)
+	}
+	resp, err := runWithGitPreflight(req, run)
+	resp.DurationMS = time.Since(start).Milliseconds()
+	return resp, err
+}
+
+// execPrepared runs one supervised process after the workdir is ready. Both
+// preflight and command recheck admission at start and own their cleanup.
+func (b *DockerBackend) execPrepared(ctx context.Context, workerID string, req ExecRequest, cleanup func(context.Context) error, landlockMode string, admit *admissionGate, setupStderr string, setupTruncated bool) (ExecResponse, error) {
+	start := time.Now()
 	// The setup write already happened. If the command then never starts,
 	// no command wrapper emits the degradation warning the setup wrapper
 	// may have printed, so every failure from here carries the setup
@@ -2909,6 +2932,7 @@ func (b *DockerBackend) clearWorkerID(tc *taskContainers, workerID string) {
 		cur.workerID = ""
 		cur.workerExtraHosts = ""
 		cur.workerRecovered = false
+		cur.workerGitEnv = ""
 	}
 	b.mu.Unlock()
 }
