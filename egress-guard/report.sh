@@ -20,14 +20,25 @@ if [ -f "$LOG" ]; then
 fi
 
 echo "=== 1) Connections flagged by the firewall (since: $SINCE) ==="
-if journalctl -k --since "$SINCE" -q --no-pager -g 'ARTEX-EGRESS-' >/dev/null 2>&1; then
-  journalctl -k --since "$SINCE" -q --no-pager -g 'ARTEX-EGRESS-' \
-    | grep -oE 'ARTEX-EGRESS-[a-z]+ .*DST=[0-9.]+.*PROTO=[A-Z]+( .*DPT=[0-9]+)?' \
+# --version stops before a journal is opened, so an invalid period is reported without access to it too.
+command -v journalctl >/dev/null && journalctl --since "$SINCE" --version >/dev/null
+# Without access to the system journal, journalctl may still exit 0 and only hint at it on stderr, unless -q is given.
+if [ -z "$(journalctl -k -n 1 -q --no-pager 2>/dev/null)" ] && [ -n "$(journalctl -k -n 1 --no-pager 2>&1 >/dev/null)" ]; then
+  echo "(cannot read kernel log: run with sudo or add your user to the adm group)"
+else
+  # No journalctl -g: it exits 1 both on an error and when nothing matches.
+  # lastpipe keeps the row count in this shell, and a failed read stops the script before "(none)".
+  shopt -s lastpipe
+  rows=0
+  journalctl -k --since "$SINCE" -q --no-pager \
+    | { grep -oE 'ARTEX-EGRESS-[a-z]+ .*DST=[0-9.]+.*PROTO=[A-Z]+( .*DPT=[0-9]+)?' || true; } \
     | sed -E 's/^ARTEX-EGRESS-([a-z]+) .*DST=([0-9.]+).*PROTO=([A-Z]+)( .*DPT=([0-9]+))?.*/\1 \2 \3 \5/' \
     | sort | uniq -c | sort -rn \
-    | while read -r cnt mode ip proto port; do printf '%6s  %-8s %-16s %-5s %-6s %s\n' "$cnt" "$mode" "$ip" "$proto" "${port:--}" "${ip2name[$ip]:-(no DNS: direct IP)}"; done
-else
-  echo "(cannot read kernel log: run with sudo or add your user to the adm group)"
+    | while read -r cnt mode ip proto port; do
+        rows=$((rows + 1))
+        printf '%6s  %-8s %-16s %-5s %-6s %s\n' "$cnt" "$mode" "$ip" "$proto" "${port:--}" "${ip2name[$ip]:-(no DNS: direct IP)}"
+      done
+  if [ "$rows" -eq 0 ]; then echo "(none)"; fi
 fi
 
 echo
@@ -37,7 +48,7 @@ if [ -f "$LOG" ]; then
   awk '/ query\[(A|AAAA)\] / {for(i=1;i<=NF;i++) if($i ~ /^query\[/){print tolower($(i+1))}}' "$LOG" | sort | uniq -c | sort -rn \
     | while read -r cnt name; do
         ok=0; for s in "${sfx[@]}"; do [[ "$name" == "$s" || "$name" == *".$s" ]] && { ok=1; break; }; done
-        [ $ok -eq 0 ] && printf '%6s  %s\n' "$cnt" "$name"
+        if [ $ok -eq 0 ]; then printf '%6s  %s\n' "$cnt" "$name"; fi
       done
 else
   echo "(no $LOG yet)"
