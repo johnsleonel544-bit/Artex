@@ -1,0 +1,1584 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+function createHarness({
+  serverUrl = "http://127.0.0.1:8787",
+  token = "artex-panel-jwt-secret",
+  allowedHosts = "",
+  redactHeaders = false,
+  syncSession = undefined,
+  tabs = [{ id: 10, url: "https://app.example.com/dashboard", incognito: false }],
+  activeTabIndex = 0,
+  cookies = [],
+  rejectPartitionKey = false,
+  withCookies = true,
+  withWebRequest = true,
+  withAbortController = true,
+  rejectExtraHeaders = false,
+  attachFailCount = 0,
+  onAttach = null,
+  onGetAllCookieStores = null,
+  onFetch = null,
+  timerWrap = null,
+} = {}) {
+  const listeners = {
+    webRequest: {},
+  };
+  const ingestCalls = [];
+  const postedExchanges = [];
+  const sessionPosts = [];
+  const sessionDeletes = [];
+  const allFetches = [];
+  const attachCalls = [];
+  const detachCalls = [];
+  const sessionStorageWrites = [];
+  const localStorageWrites = [];
+  const badgeHistory = [];
+  const store = { serverUrl, token, allowedHosts, redactHeaders };
+  if (syncSession !== undefined) store.syncSession = syncSession;
+
+  let currentActiveTab = tabs[activeTabIndex] || tabs[0];
+  let remainingAttachFails = attachFailCount;
+  const cookieJar = [...cookies];
+
+  function matchesCookieDomainQuery(cookieDomain, queryDomain) {
+    const cd = String(cookieDomain || "").replace(/^\.+/, "").toLowerCase();
+    const qd = String(queryDomain || "").replace(/^\.+/, "").toLowerCase();
+    return cd === qd || cd.endsWith("." + qd);
+  }
+
+  const chrome = {
+    storage: {
+      session: {
+        set: async (data) => {
+          sessionStorageWrites.push(JSON.parse(JSON.stringify(data)));
+        },
+      },
+      local: {
+        get: async () => ({ ...store }),
+        set: async (data) => {
+          localStorageWrites.push(JSON.parse(JSON.stringify(data)));
+          Object.assign(store, data);
+        },
+      },
+    },
+    tabs: {
+      query: async () => (currentActiveTab ? [currentActiveTab] : []),
+      onUpdated: { addListener: (fn) => (listeners.tabUpdated = fn) },
+      onRemoved: { addListener: (fn) => (listeners.tabRemoved = fn) },
+    },
+    debugger: {
+      attach: async (target, version) => {
+        attachCalls.push({ target, version });
+        if (onAttach) {
+          await onAttach(target, version);
+        }
+        if (remainingAttachFails > 0) {
+          remainingAttachFails--;
+          throw new Error("Another debugger is already attached to the tab with id");
+        }
+      },
+      detach: async (target) => {
+        detachCalls.push({ target });
+      },
+      sendCommand: async (_t, method) =>
+        method === "Network.getResponseBody" ? { body: '{"cdp":true}', base64Encoded: false } : {},
+      onEvent: { addListener: (fn) => (listeners.debuggerEvent = fn) },
+      onDetach: { addListener: (fn) => (listeners.debuggerDetach = fn) },
+    },
+    action: {
+      setBadgeText(v) {
+        badgeHistory.push(v.text);
+      },
+      setBadgeBackgroundColor() {},
+    },
+    runtime: {
+      onMessage: { addListener: (fn) => (listeners.message = fn) },
+    },
+  };
+
+  if (withCookies) {
+    chrome.cookies = {
+      getAll: async (details) => {
+        if (rejectPartitionKey && details && Object.prototype.hasOwnProperty.call(details, "partitionKey")) {
+          throw new Error("Unexpected property: partitionKey");
+        }
+        return cookieJar
+          .filter((c) => {
+            if (details.storeId != null && String(c.storeId ?? "0") !== String(details.storeId)) return false;
+            if (details.domain && !matchesCookieDomainQuery(c.domain, details.domain)) return false;
+            return true;
+          })
+          .map((c) => ({ ...c }));
+      },
+      onChanged: { addListener: (fn) => (listeners.cookieChanged = fn) },
+    };
+    if (onGetAllCookieStores) {
+      chrome.cookies.getAllCookieStores = onGetAllCookieStores;
+    }
+  }
+
+  if (withWebRequest) {
+    const mkEvent = (name) => ({
+      addListener: (fn, _filter, extraSpec) => {
+        if (rejectExtraHeaders && Array.isArray(extraSpec) && extraSpec.includes("extraHeaders")) {
+          throw new Error("extraHeaders not supported");
+        }
+        listeners.webRequest[name] = fn;
+      },
+    });
+    chrome.webRequest = {
+      onBeforeRequest: mkEvent("onBeforeRequest"),
+      onBeforeSendHeaders: mkEvent("onBeforeSendHeaders"),
+      onBeforeRedirect: mkEvent("onBeforeRedirect"),
+      onHeadersReceived: mkEvent("onHeadersReceived"),
+      onCompleted: mkEvent("onCompleted"),
+      onErrorOccurred: mkEvent("onErrorOccurred"),
+    };
+  }
+
+  const defaultFetch = async (url, init = {}) => {
+    const method = (init.method || "GET").toUpperCase();
+    const parsedBody = init.body ? JSON.parse(init.body) : null;
+    allFetches.push({ url, method, headers: init.headers || {}, body: parsedBody, signal: init.signal });
+
+    if (url.endsWith("/api/traffic/ingest")) {
+      ingestCalls.push({ url, headers: init.headers || {}, body: parsedBody });
+      postedExchanges.push(...parsedBody.exchanges);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ingested: parsedBody.exchanges.length, failed: 0 }),
+        text: async () => "",
+      };
+    }
+
+    if (url.endsWith("/api/traffic/sessions") && method === "POST") {
+      sessionPosts.push({ url, headers: init.headers || {}, body: parsedBody, signal: init.signal });
+      const tokenHeaders = [...new Set((parsedBody.tokens || []).map((t) => t.name))];
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          session: {
+            label: parsedBody.label,
+            jar: parsedBody.jar,
+            sites: parsedBody.sites,
+            cookie_count: (parsedBody.cookies || []).length,
+            token_headers: tokenHeaders,
+            updated_at: "2026-12-29T00:00:00Z",
+          },
+        }),
+        text: async () => "",
+      };
+    }
+
+    if (url.includes("/api/traffic/sessions/") && method === "DELETE") {
+      sessionDeletes.push({ url, headers: init.headers || {}, signal: init.signal });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ deleted: true }),
+        text: async () => "",
+      };
+    }
+
+    return { ok: false, status: 404, text: async () => "not found", json: async () => ({}) };
+  };
+
+  const fetch = async (url, init = {}) => {
+    if (onFetch) {
+      const custom = await onFetch(url, init, defaultFetch);
+      if (custom !== undefined) return custom;
+    }
+    return defaultFetch(url, init);
+  };
+
+  const vmGlobals = {
+    chrome,
+    fetch,
+    console,
+    Map,
+    Set,
+    URL,
+    JSON,
+    Promise,
+    setTimeout: timerWrap ? timerWrap(setTimeout) : setTimeout,
+    clearTimeout,
+    TextDecoder,
+    Date,
+    Math,
+  };
+  if (withAbortController && typeof AbortController === "function") {
+    vmGlobals.AbortController = AbortController;
+  }
+  const ctx = vm.createContext(vmGlobals);
+  vm.runInContext(readFileSync(new URL("../background.js", import.meta.url), "utf8"), ctx);
+
+  const send = (msg) => new Promise((resolve) => listeners.message(msg, {}, resolve));
+  const cdpEvent = (tabId, method, params) => listeners.debuggerEvent({ tabId }, method, params);
+  const setActiveTab = (tab) => {
+    currentActiveTab = tab;
+  };
+  const emitCookieChange = (cookie, removed = false, cause = "explicit") => {
+    if (removed) {
+      const idx = cookieJar.findIndex(
+        (c) => c.name === cookie.name && c.domain === cookie.domain && String(c.storeId ?? "0") === String(cookie.storeId ?? "0")
+      );
+      if (idx >= 0) cookieJar.splice(idx, 1);
+    } else {
+      const idx = cookieJar.findIndex(
+        (c) => c.name === cookie.name && c.domain === cookie.domain && String(c.storeId ?? "0") === String(cookie.storeId ?? "0")
+      );
+      if (idx >= 0) cookieJar[idx] = { ...cookie };
+      else cookieJar.push({ ...cookie });
+    }
+    listeners.cookieChanged({ removed, cookie: { ...cookie }, cause });
+  };
+
+  return {
+    store,
+    cookieJar,
+    listeners,
+    ingestCalls,
+    postedExchanges,
+    sessionPosts,
+    sessionDeletes,
+    allFetches,
+    attachCalls,
+    detachCalls,
+    sessionStorageWrites,
+    localStorageWrites,
+    badgeHistory,
+    send,
+    cdpEvent,
+    setActiveTab,
+    emitCookieChange,
+  };
+}
+
+function emitCdpSimple(cdpEvent, tabId, id, method, url, reqHeaders = {}, respHeaders = {}) {
+  cdpEvent(tabId, "Network.requestWillBeSent", {
+    requestId: id,
+    request: { method, url, headers: reqHeaders, postData: "" },
+  });
+  cdpEvent(tabId, "Network.responseReceived", {
+    requestId: id,
+    response: { status: 200, headers: { "content-type": "application/json", ...respHeaders } },
+  });
+  cdpEvent(tabId, "Network.loadingFinished", { requestId: id });
+}
+
+test("simultaneous normal (storeId 0, account_a) and incognito (storeId 1, account_b) capture and live session sync", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/admin", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/profile", incognito: true };
+  const h = createHarness({
+    allowedHosts: "app.example.com, *.api.example.com",
+    tabs: [normalTab, incogTab],
+    cookies: [
+      {
+        name: "sid",
+        value: "normal-admin-session",
+        domain: ".example.com",
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        hostOnly: false,
+        expirationDate: 1900000000.9,
+        storeId: "0",
+      },
+      {
+        name: "sid",
+        value: "incognito-user-session",
+        domain: ".example.com",
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        hostOnly: false,
+        expirationDate: 1900000000.2,
+        storeId: "1",
+      },
+      {
+        name: "api_pref",
+        value: "v1-only",
+        domain: "v1.api.example.com",
+        path: "/v1",
+        secure: true,
+        httpOnly: false,
+        hostOnly: true,
+        storeId: "1",
+      },
+    ],
+  });
+
+  // Start normal jar (defaults to account_a, storeId "0").
+  h.setActiveTab(normalTab);
+  const startA = await h.send({ type: "start" });
+  assert.equal(startA.ok, true);
+  assert.equal(startA.jar, "normal");
+  assert.equal(startA.label, "account_a");
+  assert.equal(startA.mode, "debugger");
+
+  // Start incognito jar simultaneously (defaults to account_b, storeId "1").
+  h.setActiveTab(incogTab);
+  const startB = await h.send({ type: "start" });
+  assert.equal(startB.ok, true);
+  assert.equal(startB.jar, "incognito");
+  assert.equal(startB.label, "account_b");
+  assert.equal(startB.mode, "debugger");
+
+  // Verify exact server API contract on both initial session pushes.
+  assert.equal(h.sessionPosts.length, 2);
+  assert.equal(h.sessionPosts[0].url, "http://127.0.0.1:8787/api/traffic/sessions");
+  assert.equal(h.sessionPosts[0].headers.Authorization, "Bearer artex-panel-jwt-secret");
+  assert.deepEqual(h.sessionPosts[0].body, {
+    label: "account_a",
+    jar: "normal",
+    sites: ["app.example.com", "*.api.example.com"],
+    cookies: [
+      {
+        name: "sid",
+        value: "normal-admin-session",
+        domain: ".example.com",
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        hostOnly: false,
+        expires: 1900000000,
+      },
+    ],
+    tokens: [],
+  });
+  assert.deepEqual(h.sessionPosts[1].body, {
+    label: "account_b",
+    jar: "incognito",
+    sites: ["app.example.com", "*.api.example.com"],
+    cookies: [
+      {
+        name: "sid",
+        value: "incognito-user-session",
+        domain: ".example.com",
+        path: "/",
+        secure: true,
+        httpOnly: true,
+        hostOnly: false,
+        expires: 1900000000,
+      },
+      {
+        name: "api_pref",
+        value: "v1-only",
+        domain: "v1.api.example.com",
+        path: "/v1",
+        secure: true,
+        httpOnly: false,
+        hostOnly: true,
+        expires: 0,
+      },
+    ],
+    tokens: [],
+  });
+
+  // Both jars show active in getState and badge indicates 2x.
+  const state = await h.send({ type: "getState", jar: "incognito" });
+  assert.equal(state.jars.normal.capturing, true);
+  assert.equal(state.jars.normal.label, "account_a");
+  assert.equal(state.jars.normal.syncedCookieCount, 1);
+  assert.equal(state.jars.incognito.capturing, true);
+  assert.equal(state.jars.incognito.label, "account_b");
+  assert.equal(state.jars.incognito.syncedCookieCount, 2);
+  assert.equal(h.badgeHistory.at(-1), "2x");
+
+  // Emit traffic on both tabs simultaneously.
+  emitCdpSimple(h.cdpEvent, 10, "a1", "GET", "https://app.example.com/api/admin/users");
+  emitCdpSimple(h.cdpEvent, 20, "b1", "GET", "https://v1.api.example.com/me");
+
+  // Stop only normal jar; incognito must remain active!
+  await h.send({ type: "stop", jar: "normal" });
+  assert.equal(h.sessionDeletes.length, 1);
+  assert.equal(h.sessionDeletes[0].url, "http://127.0.0.1:8787/api/traffic/sessions/account_a");
+  const afterNormalStop = await h.send({ type: "getState", jar: "incognito" });
+  assert.equal(afterNormalStop.jars.normal.capturing, false);
+  assert.equal(afterNormalStop.jars.incognito.capturing, true);
+  assert.equal(h.badgeHistory.at(-1), "REC");
+
+  // Stop incognito jar.
+  await h.send({ type: "stop", jar: "incognito" });
+  assert.equal(h.sessionDeletes.length, 2);
+  assert.equal(h.sessionDeletes[1].url, "http://127.0.0.1:8787/api/traffic/sessions/account_b");
+  assert.deepEqual(
+    h.postedExchanges.map((e) => e.url),
+    ["https://app.example.com/api/admin/users", "https://v1.api.example.com/me"]
+  );
+  assert.equal(h.badgeHistory.at(-1), "");
+
+  // Raw cookie values must NEVER be persisted to chrome.storage.local or chrome.storage.session.
+  assert.equal(h.localStorageWrites.length, 0);
+  const dumpedSessionStorage = JSON.stringify(h.sessionStorageWrites);
+  assert.equal(dumpedSessionStorage.includes("normal-admin-session"), false);
+  assert.equal(dumpedSessionStorage.includes("incognito-user-session"), false);
+});
+
+test("label validation rejects reserved, malformed, and colliding labels across jars", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/", incognito: true };
+  const h = createHarness({ tabs: [normalTab, incogTab] });
+
+  for (const bad of ["anon", "ANON", "signed_out", "Signed-Out", "bad label", "admin@corp", "a".repeat(25)]) {
+    h.setActiveTab(normalTab);
+    const res = await h.send({ type: "start", label: bad });
+    assert.equal(res.ok, false, `expected label "${bad}" to be rejected`);
+  }
+
+  h.setActiveTab(normalTab);
+  assert.equal((await h.send({ type: "start", label: "admin_1" })).ok, true);
+
+  // Colliding label (case-insensitive) on incognito jar is refused.
+  h.setActiveTab(incogTab);
+  const collide = await h.send({ type: "start", label: "ADMIN_1" });
+  assert.equal(collide.ok, false);
+  assert.match(collide.error, /already active/i);
+
+  // Distinct label succeeds.
+  assert.equal((await h.send({ type: "start", label: "customer-2" })).ok, true);
+  await h.send({ type: "stop", jar: "normal" });
+  await h.send({ type: "stop", jar: "incognito" });
+});
+
+test("partitioned cookie filtering, panel origin exclusion, extension JWT exclusion, and partitionKey fallback", async () => {
+  const h = createHarness({
+    serverUrl: "https://artex.corp",
+    token: "artex-super-secret-jwt",
+    allowedHosts: "app.corp, *.svc.corp",
+    rejectPartitionKey: true, // exercises older Chromium fallback to { domain, storeId }
+    tabs: [{ id: 10, url: "https://app.corp/home", incognito: false }],
+    cookies: [
+      // Kept: exact host match
+      { name: "app_sid", value: "valid-1", domain: "app.corp", path: "/", hostOnly: true, storeId: "0" },
+      // Kept: partitioned cookie with in-scope topLevelSite
+      {
+        name: "part_ok",
+        value: "valid-part",
+        domain: "api.svc.corp",
+        path: "/",
+        hostOnly: true,
+        partitionKey: { topLevelSite: "https://app.corp" },
+        storeId: "0",
+      },
+      // Dropped: partitioned cookie with out-of-scope topLevelSite
+      {
+        name: "part_bad",
+        value: "leak-part",
+        domain: "api.svc.corp",
+        path: "/",
+        hostOnly: true,
+        partitionKey: { topLevelSite: "https://tracker.unrelated.example" },
+        storeId: "0",
+      },
+      // Dropped: partitioned cookie whose topLevelSite is the ARTEX panel origin
+      {
+        name: "part_panel",
+        value: "panel-part",
+        domain: "app.corp",
+        path: "/",
+        hostOnly: true,
+        partitionKey: { topLevelSite: "https://artex.corp" },
+        storeId: "0",
+      },
+      // Dropped: cookie belonging to the ARTEX panel host
+      { name: "panel_sid", value: "panel-cookie", domain: "artex.corp", path: "/", hostOnly: true, storeId: "0" },
+      // Dropped: cookie carrying the extension's own ARTEX JWT
+      { name: "artex_token", value: "artex-super-secret-jwt", domain: "app.corp", path: "/", hostOnly: true, storeId: "0" },
+      // Dropped: out-of-scope sibling host
+      { name: "other_sid", value: "other-val", domain: "other.corp", path: "/", hostOnly: true, storeId: "0" },
+      // Dropped: expired cookie
+      { name: "old_sid", value: "expired", domain: "app.corp", path: "/", hostOnly: true, expirationDate: 1000, storeId: "0" },
+    ],
+  });
+
+  const started = await h.send({ type: "start" });
+  assert.equal(started.ok, true);
+  assert.equal(h.sessionPosts.length, 1);
+  assert.deepEqual(
+    h.sessionPosts[0].body.cookies.map((c) => c.name).sort(),
+    ["app_sid", "part_ok"]
+  );
+
+  // Request carrying the extension's own JWT must NOT populate synced tokens.
+  emitCdpSimple(h.cdpEvent, 10, "t1", "GET", "https://app.corp/leak", {
+    Authorization: "Bearer artex-super-secret-jwt",
+    "X-CSRF-Token": "should-not-stick-with-panel-jwt",
+  });
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(h.sessionPosts.length, 1, "extension JWT request must never trigger token sync");
+
+  await h.send({ type: "stop" });
+});
+
+test("token header capture and debounced chrome.cookies.onChanged re-sync isolated per jar", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/", incognito: true };
+  const h = createHarness({
+    tabs: [normalTab, incogTab],
+    cookies: [
+      { name: "sid", value: "a-v1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" },
+      { name: "sid", value: "b-v1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "1" },
+    ],
+  });
+
+  h.setActiveTab(normalTab);
+  await h.send({ type: "start", label: "alice" });
+  h.setActiveTab(incogTab);
+  await h.send({ type: "start", label: "bob" });
+  assert.equal(h.sessionPosts.length, 2);
+
+  // Observe token headers on normal tab (Authorization, X-CSRF-Token, regex-matched X-Session-Token; Cookie & X-Custom excluded).
+  emitCdpSimple(h.cdpEvent, 10, "req1", "POST", "https://app.example.com/api/orders", {
+    Authorization: "Bearer alice-jwt-1",
+    "X-CSRF-Token": "csrf-aaa",
+    "X-Session-Token": "sess-111",
+    Cookie: "sid=a-v1",
+    "X-Custom-Header": "ignored",
+  });
+
+  // Rapid cookie rotation in normal storeId "0" + unrelated out-of-scope cookie change within debounce window.
+  h.emitCookieChange(
+    { name: "sid", value: "a-v2", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" },
+    false
+  );
+  h.emitCookieChange(
+    { name: "track", value: "nope", domain: "unrelated.example", path: "/", hostOnly: true, storeId: "0" },
+    false
+  );
+
+  // Wait past the 400ms debounce window; rapid updates must coalesce into a single POST for alice (and ZERO for bob).
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(h.sessionPosts.length, 3);
+  const latest = h.sessionPosts[2].body;
+  assert.equal(latest.label, "alice");
+  assert.equal(latest.jar, "normal");
+  assert.deepEqual(
+    latest.cookies.map((c) => `${c.name}=${c.value}`),
+    ["sid=a-v2"]
+  );
+  assert.deepEqual(
+    latest.tokens.map((t) => `${t.host}|${t.name}|${t.value}`).sort(),
+    [
+      "app.example.com|Authorization|Bearer alice-jwt-1",
+      "app.example.com|X-CSRF-Token|csrf-aaa",
+      "app.example.com|X-Session-Token|sess-111",
+    ]
+  );
+
+  // Ensure token values never leak into chrome.storage.session.
+  const dumpedSessionStorage = JSON.stringify(h.sessionStorageWrites);
+  assert.equal(dumpedSessionStorage.includes("alice-jwt-1"), false);
+  assert.equal(dumpedSessionStorage.includes("csrf-aaa"), false);
+
+  await h.send({ type: "stop", jar: "normal" });
+  await h.send({ type: "stop", jar: "incognito" });
+});
+
+test("redactHeaders redacts /api/traffic/ingest while still syncing live cookies and tokens to RAM-only /api/traffic/sessions", async () => {
+  const h = createHarness({
+    redactHeaders: true,
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "live-cookie-val", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+  });
+
+  await h.send({ type: "start" });
+  assert.equal(h.sessionPosts.length, 1);
+  assert.equal(h.sessionPosts[0].body.cookies[0].value, "live-cookie-val");
+
+  // CDP request with Authorization + Cookie + X-CSRF-Token in ExtraInfo.
+  h.cdpEvent(10, "Network.requestWillBeSent", {
+    requestId: "r1",
+    request: { method: "POST", url: "https://app.example.com/api/transfer", headers: { "X-CSRF-Token": "live-csrf-42" } },
+  });
+  h.cdpEvent(10, "Network.responseReceived", {
+    requestId: "r1",
+    hasExtraInfo: true,
+    response: { status: 200, headers: { "content-type": "application/json" } },
+  });
+  h.cdpEvent(10, "Network.requestWillBeSentExtraInfo", {
+    requestId: "r1",
+    headers: { Authorization: "Bearer live-user-jwt", Cookie: "sid=live-cookie-val", "X-CSRF-Token": "live-csrf-42" },
+  });
+  h.cdpEvent(10, "Network.responseReceivedExtraInfo", {
+    requestId: "r1",
+    headers: { "set-cookie": "sid=rotated-cookie; HttpOnly" },
+  });
+  h.cdpEvent(10, "Network.loadingFinished", { requestId: "r1" });
+
+  await new Promise((r) => setTimeout(r, 500));
+  await h.send({ type: "stop" });
+
+  // Recorded traffic sent to /api/traffic/ingest is redacted.
+  assert.equal(h.postedExchanges.length, 1);
+  assert.equal(h.postedExchanges[0].requestHeaders.Authorization, "[REDACTED]");
+  assert.equal(h.postedExchanges[0].requestHeaders.Cookie, "[REDACTED]");
+  assert.equal(h.postedExchanges[0].responseHeaders["set-cookie"], "[REDACTED]");
+
+  // Live RAM-only session vault STILL received unredacted live credentials.
+  const lastSync = h.sessionPosts.at(-1).body;
+  assert.equal(lastSync.cookies[0].value, "live-cookie-val");
+  assert.deepEqual(
+    lastSync.tokens.map((t) => `${t.name}=${t.value}`).sort(),
+    ["Authorization=Bearer live-user-jwt", "X-CSRF-Token=live-csrf-42"]
+  );
+});
+
+test("stop and disconnectSession revoke server session via DELETE and wipe in-memory tokens", async () => {
+  const h = createHarness({
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "live-1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+  });
+
+  await h.send({ type: "start", label: "qa_tester" });
+  emitCdpSimple(h.cdpEvent, 10, "1", "GET", "https://app.example.com/me", {
+    Authorization: "Bearer temp-tok",
+  });
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(h.sessionPosts.length, 2);
+
+  // disconnectSession revokes live session without stopping traffic capture.
+  const disc = await h.send({ type: "disconnectSession" });
+  assert.equal(disc.ok, true);
+  assert.equal(h.sessionDeletes.length, 1);
+  assert.equal(h.sessionDeletes[0].url, "http://127.0.0.1:8787/api/traffic/sessions/qa_tester");
+  assert.equal(h.sessionDeletes[0].headers.Authorization, "Bearer artex-panel-jwt-secret");
+
+  const stMid = await h.send({ type: "getState" });
+  assert.equal(stMid.capturing, true);
+  assert.equal(stMid.syncSession, false);
+  assert.equal(stMid.sessionSynced, false);
+  assert.equal(stMid.syncedCookieCount, 0);
+
+  // Cookie changes after disconnectSession do NOT trigger any sync.
+  h.emitCookieChange(
+    { name: "sid", value: "live-2", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" },
+    false
+  );
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(h.sessionPosts.length, 2);
+
+  // Restart fresh capture and verify stop also revokes and clears tokens.
+  await h.send({ type: "stop" });
+  await h.send({ type: "start", label: "qa_tester" });
+  assert.equal(h.sessionPosts.length, 3);
+  assert.deepEqual(h.sessionPosts[2].body.tokens, [], "tokens from prior session must be wiped");
+
+  // Downgrading serverUrl to plain remote http prevents sending DELETE with Bearer token.
+  h.store.serverUrl = "http://attacker.example:8787";
+  await h.send({ type: "stop" });
+  assert.equal(h.sessionDeletes.length, 1, "must not send DELETE over plain http to non-loopback host");
+});
+
+test("chrome.debugger.attach failure errors without webRequest, and falls back + upgrades cleanly when webRequest is available", async () => {
+  // Without chrome.webRequest: exact legacy error behavior.
+  const noWr = createHarness({
+    withCookies: false,
+    withWebRequest: false,
+    attachFailCount: 1,
+  });
+  const failRes = await noWr.send({ type: "start" });
+  assert.equal(failRes.ok, false);
+  assert.match(failRes.error, /^attach failed:/);
+
+  // With chrome.webRequest: falls back cleanly, captures traffic & tokens, and upgrades on tab complete.
+  const h = createHarness({
+    redactHeaders: true,
+    withCookies: true,
+    withWebRequest: true,
+    rejectExtraHeaders: true, // exercises fallback registration without extraHeaders
+    attachFailCount: 1, // first attach fails, second (upgrade) succeeds
+    cookies: [{ name: "sid", value: "wr-cookie", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+  });
+
+  const started = await h.send({ type: "start", label: "sso_user" });
+  assert.equal(started.ok, true);
+  assert.equal(started.mode, "webRequest");
+  assert.equal(h.badgeHistory.at(-1), "WR");
+  assert.equal(h.sessionPosts.length, 1);
+
+  // In-scope webRequest exchange is captured (without response body), redacted on ingest, live on session sync.
+  h.listeners.webRequest.onBeforeRequest({
+    requestId: "wr-1",
+    tabId: 10,
+    method: "POST",
+    url: "https://app.example.com/api/login",
+    requestBody: { formData: { user: ["alice"] } },
+  });
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-1",
+    tabId: 10,
+    method: "POST",
+    url: "https://app.example.com/api/login",
+    requestHeaders: [
+      { name: "Authorization", value: "Bearer wr-live-jwt" },
+      { name: "Cookie", value: "sid=wr-cookie" },
+      { name: "X-CSRF-Token", value: "wr-csrf-9" },
+    ],
+  });
+  h.listeners.webRequest.onCompleted({
+    requestId: "wr-1",
+    tabId: 10,
+    statusCode: 200,
+    responseHeaders: [
+      { name: "Content-Type", value: "application/json" },
+      { name: "Set-Cookie", value: "sid=wr-cookie-2; HttpOnly" },
+    ],
+  });
+
+  // Out-of-scope, panel origin, and extension-token requests in webRequest mode are dropped.
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-out",
+    tabId: 10,
+    method: "GET",
+    url: "https://sso.unrelated.example/callback",
+    requestHeaders: [{ name: "Authorization", value: "Bearer sso-secret" }],
+  });
+  h.listeners.webRequest.onCompleted({ requestId: "wr-out", tabId: 10, statusCode: 200, responseHeaders: [] });
+
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-panel",
+    tabId: 10,
+    method: "GET",
+    url: "http://127.0.0.1:8787/api/tasks",
+    requestHeaders: [],
+  });
+  h.listeners.webRequest.onCompleted({ requestId: "wr-panel", tabId: 10, statusCode: 200, responseHeaders: [] });
+
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-jwt",
+    tabId: 10,
+    method: "GET",
+    url: "https://app.example.com/leak",
+    requestHeaders: [{ name: "Authorization", value: "Bearer artex-panel-jwt-secret" }],
+  });
+  h.listeners.webRequest.onCompleted({ requestId: "wr-jwt", tabId: 10, statusCode: 200, responseHeaders: [] });
+
+  // Wait for debounced token sync in webRequest mode.
+  await new Promise((r) => setTimeout(r, 450));
+  assert.equal(h.sessionPosts.length, 2);
+  assert.deepEqual(
+    h.sessionPosts[1].body.tokens.map((t) => `${t.name}=${t.value}`).sort(),
+    ["Authorization=Bearer wr-live-jwt", "X-CSRF-Token=wr-csrf-9"]
+  );
+
+  // Tab navigation completes -> upgrades cleanly to debugger mode without losing queued exchange or session state!
+  h.listeners.tabUpdated(10, { status: "complete" });
+  await new Promise((r) => setTimeout(r, 30));
+  const upgradedState = await h.send({ type: "getState" });
+  assert.equal(upgradedState.mode, "debugger");
+  assert.equal(upgradedState.queued, 1, "queued webRequest exchange must survive upgrade");
+  assert.equal(upgradedState.sessionSynced, true);
+  assert.equal(h.badgeHistory.at(-1), "REC");
+
+  // Subsequent exchange is captured via CDP with full response body!
+  emitCdpSimple(h.cdpEvent, 10, "cdp-after", "GET", "https://app.example.com/api/data");
+  await h.send({ type: "stop" });
+
+  assert.equal(h.postedExchanges.length, 2);
+  assert.equal(h.postedExchanges[0].url, "https://app.example.com/api/login");
+  assert.equal(h.postedExchanges[0].requestBody, "user=alice");
+  assert.equal(h.postedExchanges[0].responseBody, "");
+  assert.equal(h.postedExchanges[0].requestHeaders.Authorization, "[REDACTED]");
+  assert.equal(h.postedExchanges[0].requestHeaders.Cookie, "[REDACTED]");
+  assert.equal(h.postedExchanges[0].responseHeaders["set-cookie"], "[REDACTED]");
+  assert.equal(h.postedExchanges[1].url, "https://app.example.com/api/data");
+  assert.equal(h.postedExchanges[1].responseBody, '{"cdp":true}');
+});
+
+test("in-memory live token map is capped at 200 entries and debugger detach revokes synced session", async () => {
+  const h = createHarness({
+    allowedHosts: "*.example.com",
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "s1", domain: ".example.com", path: "/", hostOnly: false, storeId: "0" }],
+  });
+
+  await h.send({ type: "start", label: "cap_test" });
+  for (let i = 0; i < 215; i++) {
+    emitCdpSimple(h.cdpEvent, 10, `tok-${i}`, "GET", `https://svc${i}.example.com/api`, {
+      Authorization: `Bearer tok-${i}`,
+    });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  await h.send({ type: "syncNow" });
+  const latest = h.sessionPosts.at(-1).body;
+  assert.equal(latest.tokens.length, 200);
+  assert.equal(latest.tokens[0].value, "Bearer tok-15");
+  assert.equal(latest.tokens[199].value, "Bearer tok-214");
+
+  // Unexpected debugger detach revokes the live server session and clears sync state.
+  h.listeners.debuggerDetach({ tabId: 10 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.sessionDeletes.length, 1);
+  assert.equal(h.sessionDeletes[0].url, "http://127.0.0.1:8787/api/traffic/sessions/cap_test");
+  const st = await h.send({ type: "getState" });
+  assert.equal(st.capturing, false);
+  assert.equal(st.sessionSynced, false);
+  assert.equal(st.syncedCookieCount, 0);
+});
+
+test("start rejects an explicit msg.jar that does not match the active tab window", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/normal", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/incognito", incognito: true };
+  const h = createHarness({
+    tabs: [normalTab, incogTab],
+    cookies: [
+      { name: "sid", value: "incog-secret", domain: "app.example.com", path: "/", hostOnly: true, storeId: "1" },
+    ],
+  });
+
+  // Active tab is Incognito, explicit jar is "normal" -> must reject before attach/sync.
+  h.setActiveTab(incogTab);
+  const res1 = await h.send({ type: "start", jar: "normal", label: "account_a" });
+  assert.equal(res1.ok, false);
+  assert.equal(res1.error, "Requested jar does not match the active tab window.");
+  assert.equal(h.attachCalls.length, 0);
+  assert.equal(h.sessionPosts.length, 0);
+
+  // Active tab is Normal, explicit jar is "incognito" -> must reject before attach/sync.
+  h.setActiveTab(normalTab);
+  const res2 = await h.send({ type: "start", jar: "incognito", label: "account_b" });
+  assert.equal(res2.ok, false);
+  assert.equal(res2.error, "Requested jar does not match the active tab window.");
+  assert.equal(h.attachCalls.length, 0);
+  assert.equal(h.sessionPosts.length, 0);
+
+  // Matching jar succeeds.
+  const res3 = await h.send({ type: "start", jar: "normal", label: "account_a" });
+  assert.equal(res3.ok, true);
+  assert.equal(res3.jar, "normal");
+  await h.send({ type: "stop", jar: "normal" });
+});
+
+test("concurrent starts reserve ownership synchronously across jars and release on failure", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/a", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/b", incognito: true };
+  let releaseAttach = null;
+  let attachGate = new Promise((r) => {
+    releaseAttach = r;
+  });
+
+  const h = createHarness({
+    tabs: [normalTab, incogTab],
+    withWebRequest: false,
+    onAttach: async () => {
+      await attachGate;
+    },
+  });
+
+  // Kick off Normal start ("same") and wait until it enters chrome.debugger.attach.
+  h.setActiveTab(normalTab);
+  const pNormal1 = h.send({ type: "start", label: "same" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.attachCalls.length, 1);
+
+  // Concurrent duplicate start on Normal jar must be rejected immediately (no second attach).
+  const dupNormal = await h.send({ type: "start", label: "other" });
+  assert.equal(dupNormal.ok, false);
+  assert.match(dupNormal.error, /already in progress/i);
+  assert.equal(h.attachCalls.length, 1);
+
+  // Concurrent start on Incognito jar with normalized colliding label "SAME" must be rejected immediately.
+  h.setActiveTab(incogTab);
+  const collideIncog = await h.send({ type: "start", label: "SAME" });
+  assert.equal(collideIncog.ok, false);
+  assert.match(collideIncog.error, /already active/i);
+  assert.equal(h.attachCalls.length, 1);
+
+  // Release Normal attach -> Normal start succeeds cleanly.
+  releaseAttach();
+  const rNormal1 = await pNormal1;
+  assert.equal(rNormal1.ok, true);
+  assert.equal(rNormal1.label, "same");
+  await h.send({ type: "stop", jar: "normal" });
+
+  // Verify reservation is released on failure (attach fails with webRequest disabled).
+  const failHarness = createHarness({
+    tabs: [normalTab, incogTab],
+    withWebRequest: false,
+    attachFailCount: 1,
+  });
+  failHarness.setActiveTab(normalTab);
+  const failed = await failHarness.send({ type: "start", label: "retry_lbl" });
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /^attach failed:/);
+
+  // Immediately retrying on Incognito with the same label succeeds because reservation was released.
+  failHarness.setActiveTab(incogTab);
+  const retryOk = await failHarness.send({ type: "start", label: "RETRY_LBL" });
+  assert.equal(retryOk.ok, true);
+  assert.equal(retryOk.jar, "incognito");
+  await failHarness.send({ type: "stop", jar: "incognito" });
+
+  // Stop called while start is awaiting debugger.attach cancels startup, detaches, and releases reservation.
+  let releaseCancelAttach = null;
+  const cancelAttachGate = new Promise((r) => {
+    releaseCancelAttach = r;
+  });
+  let blockOnce = true;
+  const cancelH = createHarness({
+    tabs: [normalTab],
+    onAttach: async () => {
+      if (blockOnce) {
+        blockOnce = false;
+        await cancelAttachGate;
+      }
+    },
+  });
+  cancelH.setActiveTab(normalTab);
+  const pCancelStart = cancelH.send({ type: "start", label: "cancel_me" });
+  await new Promise((r) => setTimeout(r, 15));
+  const stopDuringStart = await cancelH.send({ type: "stop" });
+  assert.equal(stopDuringStart.ok, true);
+  releaseCancelAttach();
+  const cancelStartRes = await pCancelStart;
+  assert.equal(cancelStartRes.ok, false);
+  assert.match(cancelStartRes.error, /cancelled/i);
+  assert.equal(cancelH.detachCalls.length, 1, "cancelled start must detach its newly attached debugger");
+  assert.equal((await cancelH.send({ type: "getState" })).capturing, false);
+  // Subsequent start succeeds because cancelled reservation was released in finally.
+  assert.equal((await cancelH.send({ type: "start", label: "cancel_me" })).ok, true);
+  await cancelH.send({ type: "stop" });
+});
+
+test("cross-jar label reuse waits for prior sync and revocation so stale POST/DELETE never clobbers new session", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/a", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/b", incognito: true };
+  const timeline = [];
+  let releaseDelete = null;
+  const deleteGate = new Promise((r) => {
+    releaseDelete = r;
+  });
+  let stallSecondPost = true;
+  let postCount = 0;
+
+  const h = createHarness({
+    tabs: [normalTab, incogTab],
+    cookies: [
+      { name: "sid", value: "normal-v1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" },
+      { name: "sid", value: "incog-v1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "1" },
+    ],
+    onFetch: async (url, init, defaultFetch) => {
+      const method = (init.method || "GET").toUpperCase();
+      if (url.endsWith("/api/traffic/sessions") && method === "POST") {
+        postCount++;
+        const body = JSON.parse(init.body);
+        if (postCount === 2 && stallSecondPost) {
+          stallSecondPost = false;
+          timeline.push(`POST-start:${body.jar}:${body.label}`);
+          return new Promise((_resolve, reject) => {
+            if (init.signal) {
+              init.signal.addEventListener("abort", () => {
+                timeline.push(`POST-aborted:${body.jar}:${body.label}`);
+                reject(new Error("aborted"));
+              });
+            }
+          });
+        }
+        const res = await defaultFetch(url, init);
+        timeline.push(`POST-done:${body.jar}:${body.label}`);
+        return res;
+      }
+      if (url.includes("/api/traffic/sessions/") && method === "DELETE") {
+        timeline.push(`DELETE-start:${url.split("/").at(-1)}`);
+        await deleteGate;
+        const res = await defaultFetch(url, init);
+        timeline.push(`DELETE-done:${url.split("/").at(-1)}`);
+        return res;
+      }
+      return undefined;
+    },
+  });
+
+  // Start Normal with "shared".
+  h.setActiveTab(normalTab);
+  assert.equal((await h.send({ type: "start", label: "shared" })).ok, true);
+
+  // Trigger a slow/stalled sync POST on Normal.
+  const slowSync = h.send({ type: "syncNow", jar: "normal" });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Detach Normal while POST is in-flight: revokeSession aborts POST and starts slow DELETE.
+  h.listeners.debuggerDetach({ tabId: 10 });
+  await slowSync;
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Immediately try to reuse "SHARED" on Incognito BEFORE Normal's DELETE finishes.
+  h.setActiveTab(incogTab);
+  const incogStartPromise = h.send({ type: "start", label: "SHARED" });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // While Incognito is waiting on prior revocation, its POST must NOT have fired yet,
+  // and Normal trying to grab "shared" back must be rejected by Incognito's reservation.
+  assert.equal(timeline.includes("POST-done:incognito:SHARED"), false);
+  h.setActiveTab(normalTab);
+  const blockedNormal = await h.send({ type: "start", label: "shared" });
+  assert.equal(blockedNormal.ok, false);
+  assert.match(blockedNormal.error, /already active/i);
+
+  // Release Normal's DELETE -> Normal's DELETE finishes strictly BEFORE Incognito's POST!
+  releaseDelete();
+  const incogStarted = await incogStartPromise;
+  assert.equal(incogStarted.ok, true);
+  assert.equal(incogStarted.jar, "incognito");
+
+  const delDoneIdx = timeline.indexOf("DELETE-done:shared");
+  const incogPostIdx = timeline.indexOf("POST-done:incognito:SHARED");
+  assert.ok(delDoneIdx >= 0, `expected DELETE-done:shared in ${JSON.stringify(timeline)}`);
+  assert.ok(incogPostIdx > delDoneIdx, `expected Incognito POST after DELETE: ${JSON.stringify(timeline)}`);
+  assert.ok(timeline.includes("POST-aborted:normal:shared"), `expected stale Normal POST to be aborted: ${JSON.stringify(timeline)}`);
+
+  const st = await h.send({ type: "getState", jar: "incognito" });
+  assert.equal(st.capturing, true);
+  assert.equal(st.sessionSynced, true);
+  assert.equal(st.label, "SHARED");
+
+  // Stop Incognito cleanly (deleteGate is already resolved).
+  await h.send({ type: "stop", jar: "incognito" });
+});
+
+test("stalled server POST and DELETE are bounded by abortable timeouts without blocking stop", async () => {
+  const scheduledTimeouts = [];
+  const scaledTimers = (realSetTimeout) => (fn, ms) => {
+    scheduledTimeouts.push(ms);
+    return realSetTimeout(fn, ms >= 1000 ? 35 : ms);
+  };
+
+  let stallPost = true;
+  let stallDelete = true;
+  let lastPostSignal = null;
+  let lastDeleteSignal = null;
+
+  const h = createHarness({
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "s1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+    timerWrap: scaledTimers,
+    onFetch: async (url, init) => {
+      const method = (init.method || "GET").toUpperCase();
+      if (url.endsWith("/api/traffic/sessions") && method === "POST" && stallPost) {
+        lastPostSignal = init.signal;
+        return new Promise(() => {}); // permanently stalled server
+      }
+      if (url.includes("/api/traffic/sessions/") && method === "DELETE" && stallDelete) {
+        lastDeleteSignal = init.signal;
+        return new Promise(() => {}); // permanently stalled server
+      }
+      return undefined;
+    },
+  });
+
+  // Initial start hits stalled POST -> bounded by SESSION_SYNC_TIMEOUT_MS (5000ms) and records lastSyncError.
+  const started = await h.send({ type: "start", label: "stall_user" });
+  assert.equal(started.ok, true);
+  assert.ok(scheduledTimeouts.includes(5000), `expected 5000ms POST timeout in ${JSON.stringify(scheduledTimeouts)}`);
+  assert.ok(lastPostSignal && lastPostSignal.aborted, "stalled POST AbortController must be aborted on timeout");
+  const stErr = await h.send({ type: "getState" });
+  assert.match(stErr.lastSyncError, /timed out/i);
+
+  // Trigger a new stalled POST, then immediately call stop while DELETE also stalls.
+  emitCdpSimple(h.cdpEvent, 10, "t1", "GET", "https://app.example.com/me", { Authorization: "Bearer live-tok" });
+  await new Promise((r) => setTimeout(r, 15));
+  const syncPromise = h.send({ type: "syncNow" });
+  await new Promise((r) => setTimeout(r, 5));
+  const postSigBeforeStop = lastPostSignal;
+
+  const stopRes = await h.send({ type: "stop" });
+  await syncPromise;
+  assert.equal(stopRes.ok, true);
+  assert.ok(postSigBeforeStop && postSigBeforeStop.aborted, "stop must immediately abort in-flight sync POST");
+  assert.ok(scheduledTimeouts.includes(3000), `expected 3000ms DELETE timeout in ${JSON.stringify(scheduledTimeouts)}`);
+  assert.ok(lastDeleteSignal && lastDeleteSignal.aborted, "stalled DELETE AbortController must be aborted on timeout");
+
+  // Local stop state MUST be finalized even though both POST and DELETE stalled.
+  const stAfter = await h.send({ type: "getState" });
+  assert.equal(stAfter.capturing, false);
+  assert.equal(stAfter.mode, "idle");
+  assert.equal(stAfter.sessionSynced, false);
+  assert.equal(h.detachCalls.length, 1);
+
+  // Restart with working server to confirm in-memory tokens were wiped.
+  stallPost = false;
+  stallDelete = false;
+  await h.send({ type: "start", label: "stall_user" });
+  assert.deepEqual(h.sessionPosts.at(-1).body.tokens, []);
+  await h.send({ type: "stop" });
+
+  // Also verify bounded timeout works cleanly in minimal VM mocks without AbortController.
+  const noAbort = createHarness({
+    withAbortController: false,
+    timerWrap: scaledTimers,
+    cookies: [{ name: "sid", value: "s2", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+    onFetch: async (url, init) => {
+      if (url.includes("/api/traffic/sessions")) return new Promise(() => {});
+      return undefined;
+    },
+  });
+  await noAbort.send({ type: "start", label: "no_abort" });
+  const noAbortStop = await noAbort.send({ type: "stop" });
+  assert.equal(noAbortStop.ok, true);
+  assert.equal((await noAbort.send({ type: "getState" })).capturing, false);
+});
+
+test("unscoped stop, flushNow, and disconnectSession target sole active incognito capture from a normal tab", async () => {
+  const normalTab = { id: 10, url: "https://app.example.com/normal", incognito: false };
+  const incogTab = { id: 20, url: "https://app.example.com/incog", incognito: true };
+  const h = createHarness({
+    tabs: [normalTab, incogTab],
+    cookies: [
+      { name: "sid", value: "incog-1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "1" },
+    ],
+  });
+
+  // Start ONLY incognito capture.
+  h.setActiveTab(incogTab);
+  assert.equal((await h.send({ type: "start" })).ok, true);
+  emitCdpSimple(h.cdpEvent, 20, "inc1", "GET", "https://app.example.com/api/incog");
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Switch active tab to Normal window, then send unscoped flushNow / disconnectSession / stop.
+  h.setActiveTab(normalTab);
+  const flushed = await h.send({ type: "flushNow" });
+  assert.equal(flushed.jar, "incognito");
+  assert.deepEqual(h.postedExchanges.map((e) => e.url), ["https://app.example.com/api/incog"]);
+
+  const disc = await h.send({ type: "disconnectSession" });
+  assert.equal(disc.ok, true);
+  assert.equal(disc.jar, "incognito");
+  assert.equal(h.sessionDeletes.length, 1);
+  assert.equal(h.sessionDeletes[0].url, "http://127.0.0.1:8787/api/traffic/sessions/account_b");
+
+  const stopped = await h.send({ type: "stop" });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.jar, "incognito");
+  const st = await h.send({ type: "getState", jar: "incognito" });
+  assert.equal(st.capturing, false);
+
+  // When BOTH jars are active, unscoped stop uses the active tab's jar.
+  h.setActiveTab(normalTab);
+  assert.equal((await h.send({ type: "start" })).ok, true);
+  h.setActiveTab(incogTab);
+  assert.equal((await h.send({ type: "start" })).ok, true);
+  h.setActiveTab(normalTab);
+  const stopNormal = await h.send({ type: "stop" });
+  assert.equal(stopNormal.jar, "normal");
+  const stBoth = await h.send({ type: "getState", jar: "incognito" });
+  assert.equal(stBoth.jars.normal.capturing, false);
+  assert.equal(stBoth.jars.incognito.capturing, true);
+  await h.send({ type: "stop" }); // now sole active is incognito -> stops incognito!
+  assert.equal((await h.send({ type: "getState", jar: "incognito" })).capturing, false);
+});
+
+test("disconnectSession during await res.json() does not restore stale sessionSynced state", async () => {
+  let holdNextJson = false;
+  let resolveJson = null;
+  const h = createHarness({
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "c1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+    onFetch: async (url, init, defaultFetch) => {
+      if (url.endsWith("/api/traffic/sessions") && (init.method || "").toUpperCase() === "POST" && holdNextJson) {
+        holdNextJson = false;
+        return {
+          ok: true,
+          status: 200,
+          json: () =>
+            new Promise((resolve) => {
+              resolveJson = resolve;
+            }),
+          text: async () => "",
+        };
+      }
+      return defaultFetch(url, init);
+    },
+  });
+
+  await h.send({ type: "start", label: "race_json" });
+  holdNextJson = true;
+  const syncP = h.send({ type: "syncNow" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(typeof resolveJson, "function", "expected syncNow to be suspended in await res.json()");
+
+  // Disconnect while syncNow is suspended inside await res.json().
+  const discP = h.send({ type: "disconnectSession" });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Resolve res.json() with stale synced metadata; post-res.json() check must ignore it!
+  resolveJson({
+    session: {
+      label: "race_json",
+      jar: "normal",
+      sites: ["app.example.com"],
+      cookie_count: 7,
+      token_headers: ["Authorization"],
+      updated_at: "2026-12-29T00:00:00Z",
+    },
+  });
+  await Promise.all([syncP, discP]);
+
+  const st = await h.send({ type: "getState" });
+  assert.equal(st.capturing, true);
+  assert.equal(st.syncSession, false);
+  assert.equal(st.sessionSynced, false);
+  assert.equal(st.syncedCookieCount, 0);
+  assert.deepEqual([...st.syncedTokenHeaders], []);
+  assert.equal(st.lastSyncAt, "");
+  assert.equal(h.sessionDeletes.length, 1);
+
+  await h.send({ type: "stop" });
+});
+
+test("in-flight webRequest fallback requests drain across debugger upgrade while new onBeforeSendHeaders are ignored", async () => {
+  const h = createHarness({
+    attachFailCount: 1,
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "wr-1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+  });
+
+  const started = await h.send({ type: "start", label: "upgrade_drain" });
+  assert.equal(started.ok, true);
+  assert.equal(started.mode, "webRequest");
+
+  // Start two in-flight webRequests BEFORE debugger upgrade.
+  h.listeners.webRequest.onBeforeRequest({
+    requestId: "wr-inflight",
+    tabId: 10,
+    method: "POST",
+    url: "https://app.example.com/api/inflight",
+    requestBody: { formData: { step: ["1"] } },
+  });
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-inflight",
+    tabId: 10,
+    method: "POST",
+    url: "https://app.example.com/api/inflight",
+    requestHeaders: [{ name: "X-CSRF-Token", value: "csrf-inflight" }],
+  });
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-err",
+    tabId: 10,
+    method: "GET",
+    url: "https://app.example.com/api/failing",
+    requestHeaders: [],
+  });
+
+  // Upgrade to debugger mode while wr-inflight and wr-err are still in flight!
+  h.listeners.tabUpdated(10, { status: "complete" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal((await h.send({ type: "getState" })).mode, "debugger");
+
+  // A NEW webRequest arriving after debugger upgrade must be ignored (CDP handles new requests).
+  h.listeners.webRequest.onBeforeSendHeaders({
+    requestId: "wr-after-upgrade",
+    tabId: 10,
+    method: "GET",
+    url: "https://app.example.com/api/new-after-upgrade",
+    requestHeaders: [{ name: "Authorization", value: "Bearer ignored-wr" }],
+  });
+  h.listeners.webRequest.onCompleted({
+    requestId: "wr-after-upgrade",
+    tabId: 10,
+    statusCode: 200,
+    responseHeaders: [],
+  });
+
+  // Existing in-flight requests finish cleanly after debugger upgrade!
+  h.listeners.webRequest.onHeadersReceived({
+    requestId: "wr-inflight",
+    tabId: 10,
+    statusCode: 201,
+    responseHeaders: [{ name: "X-Done", value: "yes" }],
+  });
+  h.listeners.webRequest.onCompleted({
+    requestId: "wr-inflight",
+    tabId: 10,
+    statusCode: 201,
+    responseHeaders: [{ name: "X-Done", value: "yes" }],
+  });
+  h.listeners.webRequest.onErrorOccurred({ requestId: "wr-err", tabId: 10 });
+
+  await h.send({ type: "stop" });
+  assert.deepEqual(
+    h.postedExchanges.map((e) => `${e.status} ${e.url}`),
+    ["201 https://app.example.com/api/inflight"]
+  );
+  assert.equal(h.postedExchanges[0].requestBody, "step=1");
+  assert.equal(h.postedExchanges[0].responseHeaders["x-done"], "yes");
+});
+
+test("out-of-order request completion preserves newer token observations", async () => {
+  const h = createHarness({
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "s1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+  });
+
+  await h.send({ type: "start", label: "seq_test" });
+
+  // Request A starts first (older seq), Request B starts second (newer seq).
+  h.cdpEvent(10, "Network.requestWillBeSent", {
+    requestId: "req-A",
+    request: {
+      method: "POST",
+      url: "https://app.example.com/api/items",
+      headers: { "X-CSRF-Token": "csrf-old-A", "X-Api-Key": "only-in-A" },
+    },
+  });
+  h.cdpEvent(10, "Network.requestWillBeSent", {
+    requestId: "req-B",
+    request: {
+      method: "POST",
+      url: "https://app.example.com/api/items",
+      headers: { "X-CSRF-Token": "csrf-new-B" },
+    },
+  });
+
+  // Request B completes FIRST.
+  h.cdpEvent(10, "Network.responseReceived", {
+    requestId: "req-B",
+    response: { status: 200, headers: { "content-type": "application/json" } },
+  });
+  h.cdpEvent(10, "Network.loadingFinished", { requestId: "req-B" });
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Request A completes SECOND (out of order) -> must NOT revert X-CSRF-Token back to csrf-old-A!
+  h.cdpEvent(10, "Network.responseReceived", {
+    requestId: "req-A",
+    response: { status: 200, headers: { "content-type": "application/json" } },
+  });
+  h.cdpEvent(10, "Network.loadingFinished", { requestId: "req-A" });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await h.send({ type: "syncNow" });
+  const tokens = h.sessionPosts.at(-1).body.tokens;
+  const byName = Object.fromEntries(tokens.map((t) => [t.name, t.value]));
+  assert.equal(byName["X-CSRF-Token"], "csrf-new-B", "older request A must not overwrite newer token from B");
+  assert.equal(byName["X-Api-Key"], "only-in-A", "distinct header only present on A is still captured");
+
+  await h.send({ type: "stop" });
+});
+
+test("CDP request with X-CSRF-Token in base headers and extension JWT in ExtraInfo Cookie never admits X-CSRF-Token", async () => {
+  const h = createHarness({
+    token: "artex-panel-jwt-secret",
+    tabs: [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    cookies: [{ name: "sid", value: "s1", domain: "app.example.com", path: "/", hostOnly: true, storeId: "0" }],
+  });
+
+  await h.send({ type: "start", label: "jwt_extra" });
+  assert.equal(h.sessionPosts.length, 1);
+
+  // Base requestWillBeSent has X-CSRF-Token without the extension JWT.
+  h.cdpEvent(10, "Network.requestWillBeSent", {
+    requestId: "leak-1",
+    request: {
+      method: "POST",
+      url: "https://app.example.com/api/action",
+      headers: { "X-CSRF-Token": "must-not-leak-csrf" },
+    },
+  });
+
+  // Even before completion/ExtraInfo, X-CSRF-Token must NOT have been admitted prematurely!
+  await h.send({ type: "syncNow" });
+  assert.deepEqual(h.sessionPosts.at(-1).body.tokens, []);
+
+  // ExtraInfo arrives carrying the extension's own JWT inside Cookie.
+  h.cdpEvent(10, "Network.responseReceived", {
+    requestId: "leak-1",
+    hasExtraInfo: true,
+    response: { status: 200, headers: { "content-type": "application/json" } },
+  });
+  h.cdpEvent(10, "Network.requestWillBeSentExtraInfo", {
+    requestId: "leak-1",
+    headers: {
+      Cookie: "artex_token=artex-panel-jwt-secret",
+      "X-CSRF-Token": "must-not-leak-csrf",
+    },
+  });
+  h.cdpEvent(10, "Network.responseReceivedExtraInfo", {
+    requestId: "leak-1",
+    headers: { "content-type": "application/json" },
+  });
+  h.cdpEvent(10, "Network.loadingFinished", { requestId: "leak-1" });
+  await new Promise((r) => setTimeout(r, 30));
+
+  await h.send({ type: "syncNow" });
+  assert.deepEqual(
+    h.sessionPosts.at(-1).body.tokens,
+    [],
+    "companion X-CSRF-Token from a request carrying the extension JWT in ExtraInfo Cookie must never be synced"
+  );
+
+  // A legitimate request whose ExtraInfo does NOT carry the extension JWT IS admitted cleanly.
+  h.cdpEvent(10, "Network.requestWillBeSent", {
+    requestId: "clean-1",
+    request: {
+      method: "POST",
+      url: "https://app.example.com/api/action",
+      headers: { "X-CSRF-Token": "clean-csrf-ok" },
+    },
+  });
+  h.cdpEvent(10, "Network.responseReceived", {
+    requestId: "clean-1",
+    hasExtraInfo: true,
+    response: { status: 200, headers: { "content-type": "application/json" } },
+  });
+  h.cdpEvent(10, "Network.requestWillBeSentExtraInfo", {
+    requestId: "clean-1",
+    headers: { Cookie: "sid=s1", "X-CSRF-Token": "clean-csrf-ok" },
+  });
+  h.cdpEvent(10, "Network.responseReceivedExtraInfo", {
+    requestId: "clean-1",
+    headers: { "content-type": "application/json" },
+  });
+  h.cdpEvent(10, "Network.loadingFinished", { requestId: "clean-1" });
+  await new Promise((r) => setTimeout(r, 30));
+
+  await h.send({ type: "syncNow" });
+  assert.deepEqual(
+    h.sessionPosts.at(-1).body.tokens.map((t) => `${t.name}=${t.value}`),
+    ["X-CSRF-Token=clean-csrf-ok"]
+  );
+  await h.send({ type: "stop" });
+  assert.deepEqual(h.postedExchanges.map((e) => e.url), ["https://app.example.com/api/action"]);
+});
+
+test("popup.js tracks retryError separately from localError and clears retryError when debugger upgrades", async () => {
+  const elements = new Map();
+  const mkEl = (id) => {
+    const handlers = {};
+    const el = {
+      id,
+      value: "",
+      checked: false,
+      textContent: "",
+      placeholder: "",
+      className: "",
+      hidden: false,
+      addEventListener: (ev, fn) => {
+        handlers[ev] = fn;
+      },
+      click: async () => {
+        if (handlers.click) await handlers.click();
+      },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "jarBadge",
+    "accountLabel",
+    "status",
+    "jarsSummary",
+    "retryDebugger",
+    "notice",
+    "error",
+    "save",
+    "serverUrl",
+    "token",
+    "allowedHosts",
+    "redactHeaders",
+    "syncSession",
+    "start",
+    "stop",
+    "flush",
+  ]) {
+    mkEl(id);
+  }
+
+  let currentMode = "webRequest";
+  let retryResponse = { ok: false, error: "tab busy" };
+  let pollFn = null;
+
+  const chrome = {
+    tabs: {
+      query: async () => [{ id: 10, url: "https://app.example.com/", incognito: false }],
+    },
+    storage: {
+      local: {
+        get: async () => ({ serverUrl: "http://127.0.0.1:8787", token: "tok", allowedHosts: "" }),
+        set: async () => {},
+      },
+    },
+    runtime: {
+      sendMessage: async (msg) => {
+        if (msg.type === "getState") {
+          return {
+            jar: "normal",
+            label: "account_a",
+            capturing: true,
+            mode: currentMode,
+            tabId: 10,
+            allowedHosts: ["app.example.com"],
+            syncSession: true,
+            sessionSynced: true,
+            syncedCookieCount: 1,
+            syncedTokenHeaders: [],
+            ingested: 0,
+            queued: 0,
+            failed: 0,
+            dropped: 0,
+            fallbackReason: currentMode === "webRequest" ? "fallback active" : "",
+            lastSyncError: "",
+            lastError: "",
+            jars: {
+              normal: { capturing: true, mode: currentMode, label: "account_a", jar: "normal" },
+              incognito: { capturing: false, mode: "idle", label: "account_b", jar: "incognito" },
+            },
+          };
+        }
+        if (msg.type === "retryDebugger") return retryResponse;
+        return { ok: true };
+      },
+    },
+  };
+
+  const ctx = vm.createContext({
+    document: { getElementById: (id) => elements.get(id) },
+    chrome,
+    URL,
+    Set,
+    setTimeout: () => 0,
+    setInterval: (fn) => {
+      pollFn = fn;
+      return 1;
+    },
+    console,
+  });
+  vm.runInContext(readFileSync(new URL("../popup.js", import.meta.url), "utf8"), ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Click Retry debugger while in webRequest mode -> retryError shown.
+  await elements.get("retryDebugger").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(elements.get("error").textContent, "Debugger retry failed: tab busy");
+
+  // Polled state confirms automatic upgrade to debugger -> retryError clears!
+  currentMode = "debugger";
+  await pollFn();
+  assert.equal(elements.get("error").textContent, "");
+
+  // Now set BOTH a settings validation error (localError) AND a retryError in webRequest mode.
+  currentMode = "webRequest";
+  await pollFn();
+  await elements.get("retryDebugger").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(elements.get("error").textContent, "Debugger retry failed: tab busy");
+
+  elements.get("serverUrl").value = "http://remote.insecure.example:8787";
+  await elements.get("save").click();
+  assert.match(elements.get("error").textContent, /Plain http:\/\//);
+
+  // Automatic upgrade to debugger clears retryError while PRESERVING localError!
+  currentMode = "debugger";
+  await pollFn();
+  assert.match(elements.get("error").textContent, /Plain http:\/\//);
+
+  // Saving a valid URL clears localError, and retryError is already gone so error banner is empty.
+  elements.get("serverUrl").value = "https://artex.example";
+  await elements.get("save").click();
+  assert.equal(elements.get("error").textContent, "");
+});
+
