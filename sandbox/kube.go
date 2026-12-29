@@ -1850,6 +1850,10 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 		return ExecResponse{}, fmt.Errorf("%w: heavy worker memory profile is disabled", ErrBadRequest)
 	}
 	req.ScopeCIDRs = b.scopeForCluster(req.ScopeCIDRs)
+	effectiveDomains, _, _, err := EgressScopeWithReferenceHosts(req.ScopeDomains, req.ScopeCIDRs, req.ReferenceHosts)
+	if err != nil {
+		return ExecResponse{}, fmt.Errorf("%w: reference_hosts: %v", ErrBadRequest, err)
+	}
 	capture := req.Capture != nil
 	chained := capture && b.cfg.CaptureUpstream != ""
 	state := &captureRequest{on: capture}
@@ -1857,7 +1861,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 		state.token, state.caPEM = req.Capture.Token, req.Capture.CACertPEM
 	}
 	start := time.Now()
-	kt, err := b.ensureTaskCapture(ctx, taskID, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, state, req.WorkerMemoryProfile)
+	kt, err := b.ensureTaskCapture(ctx, taskID, effectiveDomains, req.ScopeCIDRs, req.DenyRules, state, req.WorkerMemoryProfile)
 	if err != nil {
 		if errors.Is(err, ErrWorkerPolicy) {
 			// The wrapper refused to start the command because the node cannot
