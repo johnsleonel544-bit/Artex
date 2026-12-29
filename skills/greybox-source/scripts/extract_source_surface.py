@@ -9,12 +9,15 @@ symlink escape protection. Zero third-party dependencies (Python 3 stdlib only).
 from __future__ import annotations
 
 import argparse
+import ast
 import heapq
+import io
 import json
 import os
 import posixpath
 import re
 import sys
+import tokenize
 from pathlib import Path
 from typing import Any
 
@@ -104,7 +107,7 @@ RE_GO_ROUTER = re.compile(
 RE_GO_METHOD_PATH = re.compile(r"^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(/\S*)$")
 
 RE_PY_ROUTE = re.compile(
-    r"@\s*[A-Za-z_][A-Za-z0-9_.]*\.route\s*\(\s*[\"']([^\"']+)[\"']([^)]*)\)"
+    r"@\s*[A-Za-z_][A-Za-z0-9_.]*\.(?:api_)?route\s*\("
 )
 RE_PY_VERB = re.compile(
     r"@\s*[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|delete|patch|options|head)\s*\(\s*[\"']([^\"']+)[\"']"
@@ -114,6 +117,228 @@ RE_PY_DEF = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 RE_PY_DJANGO = re.compile(
     r"\b(?:re_path|path)\s*\(\s*r?[\"']([^\"']*)[\"']\s*,\s*([A-Za-z0-9_.]+)"
 )
+
+
+def find_python_call_end(source: str, open_paren: int) -> int | None:
+    """Find the closing parenthesis matching open_paren in Python source."""
+    depth = 0
+    quote: str | None = None
+    triple = False
+    escaped = False
+    comment = False
+    i = open_paren
+
+    while i < len(source):
+        char = source[i]
+
+        if comment:
+            if char == "\n":
+                comment = False
+            i += 1
+            continue
+
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif triple and source.startswith(quote * 3, i):
+                quote = None
+                triple = False
+                i += 3
+                continue
+            elif not triple and char == quote:
+                quote = None
+
+            i += 1
+            continue
+
+        if char == "#":
+            comment = True
+        elif char in ("'", '\"'):
+            quote = char
+            triple = source.startswith(char * 3, i)
+            if triple:
+                i += 2
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+
+        i += 1
+
+    return None
+
+
+def get_literal_python_string(node: ast.AST) -> str | None:
+    """Resolve string literals and literal concatenations without recursion."""
+    parts: list[str] = []
+    pending = [node]
+
+    while pending:
+        current = pending.pop()
+        if isinstance(current, ast.Constant) and isinstance(current.value, str):
+            parts.append(current.value)
+        elif isinstance(current, ast.BinOp) and isinstance(current.op, ast.Add):
+            # Push right first so the left operand is processed first.
+            pending.append(current.right)
+            pending.append(current.left)
+        else:
+            return None
+
+    return "".join(parts)
+
+
+def mask_python_non_code(source: str) -> str:
+    """Replace Python strings and comments with spaces while preserving offsets."""
+    masked = list(source)
+    line_offsets = [0]
+    for match in re.finditer("\n", source):
+        line_offsets.append(match.end())
+
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(source.replace("\x00", " ")).readline)
+        for token in tokens:
+            if token.type not in (tokenize.STRING, tokenize.COMMENT):
+                continue
+
+            start_row, start_col = token.start
+            end_row, end_col = token.end
+            start = line_offsets[start_row - 1] + start_col
+            end = line_offsets[end_row - 1] + end_col
+
+            for pos in range(start, min(end, len(masked))):
+                if masked[pos] not in ("\n", "\r"):
+                    masked[pos] = " "
+    except (tokenize.TokenError, IndentationError, SyntaxError, SystemError, ValueError):
+        # Keep the successfully tokenized prefix; malformed files should not
+        # prevent extraction from the rest of the source.
+        pass
+
+    return "".join(masked)
+
+
+def parse_python_route_decorator(
+    decorator: str,
+    python_constants: dict[str, str] | None = None,
+) -> tuple[str | None, list[str]]:
+    """
+    Parse a Python route decorator and return its path and HTTP methods.
+
+    Supports:
+      @app.get("/users")
+      @app.route("/users")
+      @app.route(path="/users", methods=["GET", "POST"])
+      @app.route("/users", methods=[POST])
+      @app.route("/users", methods=("/GET",))
+      @app.route("/api" + "/users")
+
+    Unresolved explicit methods return ["ANY"] rather than incorrectly
+    defaulting to GET or reporting an incomplete method list.
+    """
+    python_constants = python_constants or {}
+
+    try:
+        decorator_source = decorator.strip()
+
+        if decorator_source.startswith("@"):
+            decorator_source = decorator_source[1:].strip()
+
+        tree = ast.parse(decorator_source)
+
+    except (SyntaxError, ValueError):
+        return None, ["ANY"]
+
+    call = None
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            call = node
+            break
+
+    if call is None:
+        return None, ["ANY"]
+
+    def resolve_string(node: ast.AST) -> str | None:
+        """Resolve a literal string or a supported module-level constant."""
+        value = get_literal_python_string(node)
+
+        if value is not None:
+            return value
+
+        if isinstance(node, ast.Name):
+            constant_value = python_constants.get(node.id)
+            if isinstance(constant_value, str):
+                return constant_value
+
+        return None
+
+    # Resolve the route path.
+    path = None
+
+    if call.args:
+        path = resolve_string(call.args[0])
+
+    if path is None:
+        for keyword in call.keywords:
+            if keyword.arg == "path":
+                path = resolve_string(keyword.value)
+                break
+
+    if path is None:
+        return None, ["ANY"]
+
+    # No explicit methods argument means the decorator's default is GET.
+    methods_keyword = next(
+        (
+            keyword
+            for keyword in call.keywords
+            if keyword.arg == "methods"
+        ),
+        None,
+    )
+
+    if methods_keyword is None:
+        return path, ["GET"]
+
+    # An explicit methods argument must be a supported collection.
+    methods_node = methods_keyword.value
+
+    if not isinstance(methods_node, (ast.List, ast.Tuple, ast.Set)):
+        return path, ["ANY"]
+
+    if not methods_node.elts:
+        return path, ["ANY"]
+
+    parsed_methods = []
+    unresolved_method = False
+
+    for item in methods_node.elts:
+        method_value = resolve_string(item)
+
+        if method_value is None:
+            unresolved_method = True
+            continue
+
+        normalized = normalize_method(method_value)
+
+        if not normalized:
+            unresolved_method = True
+            continue
+
+        parsed_methods.append(normalized)
+
+    # Never present a partially resolved method collection as complete.
+    if unresolved_method or not parsed_methods:
+        return path, ["ANY"]
+
+    # Remove duplicates while preserving order.
+    parsed_methods = list(dict.fromkeys(parsed_methods))
+
+    return path, parsed_methods
+
 
 RE_JS_ROUTE = re.compile(
     r"\b(?:app|router|server|fastify|api|v\d+|[a-zA-Z0-9_]*[Rr]outer)\.(get|post|put|delete|patch|all|options|head)\s*\(\s*[\"'`](/[^\"'`]*)[\"'`]([^;\n]*)"
@@ -489,25 +714,40 @@ def last_handler_arg(args: str) -> str:
     return bound_snippet(last, 80)
 
 
-def python_auth_ctx(lines: list[str], idx: int) -> str:
-    start = idx
-    while start > 0 and lines[start - 1].strip().startswith("@"):
-        start -= 1
-    end = idx
-    for j in range(idx + 1, min(len(lines), idx + 7)):
-        tr = lines[j].strip()
-        if not tr:
-            break
-        end = j
-        if RE_PY_DEF.match(lines[j]):
-            for k in range(j, min(len(lines), j + 5)):
-                end = k
-                if "):" in lines[k] or ") ->" in lines[k]:
-                    break
-            break
-        if not tr.startswith("@"):
-            break
-    return "\n".join(lines[start : end + 1])
+def python_auth_ctx(
+    lines: list[str],
+    idx: int,
+    source: str,
+    code_only_source: str,
+    line_offsets: list[int],
+) -> str:
+    """Return the decorator block and complete function signature context."""
+    if idx < 0 or idx >= len(lines):
+        return ""
+
+    start_line = idx
+    while start_line > 0 and lines[start_line - 1].lstrip().startswith("@"):
+        start_line -= 1
+
+    def_match = re.search(
+        r"(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+"
+        r"[A-Za-z_][A-Za-z0-9_]*[ \t]*\(",
+        code_only_source[line_offsets[idx]:],
+    )
+    if not def_match:
+        return code_only_source[line_offsets[start_line]:]
+
+    def_start = line_offsets[idx] + def_match.start()
+    open_paren = line_offsets[idx] + def_match.end() - 1
+    close_paren = find_python_call_end(source, open_paren)
+    end = close_paren + 1 if close_paren is not None else len(source)
+
+    # Keep decorator arguments intact for middleware/auth classification, but
+    # use the masked source for the function signature so defaults and other
+    # string values cannot create false authentication matches.
+    decorator_context = source[line_offsets[start_line]:def_start]
+    signature_context = code_only_source[def_start:end]
+    return decorator_context + signature_context
 
 
 def java_auth_ctx(lines: list[str], idx: int) -> str:
@@ -688,42 +928,58 @@ def extract_routes(lang: str, rel_path: str, lines: list[str]) -> list[dict[str,
                 )
     elif lang == "python":
 
+        source = "\n".join(lines)
+        line_offsets = [0]
+        for offset_match in re.finditer("\n", source):
+            line_offsets.append(offset_match.end())
+        code_only_source = mask_python_non_code(source)
+
+        code_only_lines = code_only_source.splitlines()
+
         def find_py_handler(idx: int) -> str:
-            for j in range(idx + 1, min(len(lines), idx + 7)):
-                dm = RE_PY_DEF.match(lines[j])
+            for j in range(idx + 1, len(code_only_lines)):
+                dm = RE_PY_DEF.match(code_only_lines[j])
                 if dm:
                     return dm.group(1)
             return ""
 
+        for match in RE_PY_ROUTE.finditer(code_only_source):
+            line_idx = code_only_source.count("\n", 0, match.start())
+
+            open_paren = match.end() - 1
+            close_paren = find_python_call_end(source, open_paren)
+            if close_paren is None:
+                continue
+
+            decorator = source[match.start():close_paren + 1]
+            parsed = parse_python_route_decorator(decorator)
+            if parsed is None:
+                continue
+
+            raw_path, methods = parsed
+            if raw_path is None:
+                continue
+            rpath = normalize_route_path(raw_path)
+            handler = find_py_handler(line_idx)
+            auth = classify_auth(
+                rpath,
+                python_auth_ctx(lines, line_idx, source, code_only_source, line_offsets),
+            )
+
+            for meth in methods:
+                routes.append(
+                    {
+                        "method": meth,
+                        "path": rpath,
+                        "file": rel_path,
+                        "line": line_idx + 1,
+                        "handler": handler,
+                        "auth_hint": auth,
+                    }
+                )
+
         for i, line in enumerate(lines):
             if line.strip().startswith("#"):
-                continue
-            m = RE_PY_ROUTE.search(line)
-            if m:
-                rpath = normalize_route_path(m.group(1))
-                methods = ["GET"]
-                mm = RE_PY_METHODS.search(m.group(2))
-                if mm:
-                    parsed = [
-                        normalize_method(tok.strip().strip("\"'"))
-                        for tok in mm.group(1).split(",")
-                        if tok.strip().strip("\"'")
-                    ]
-                    if parsed:
-                        methods = parsed
-                handler = find_py_handler(i)
-                auth = classify_auth(rpath, python_auth_ctx(lines, i))
-                for meth in methods:
-                    routes.append(
-                        {
-                            "method": meth,
-                            "path": rpath,
-                            "file": rel_path,
-                            "line": i + 1,
-                            "handler": handler,
-                            "auth_hint": auth,
-                        }
-                    )
                 continue
             m = RE_PY_VERB.search(line)
             if m:
@@ -735,7 +991,10 @@ def extract_routes(lang: str, rel_path: str, lines: list[str]) -> list[dict[str,
                         "file": rel_path,
                         "line": i + 1,
                         "handler": find_py_handler(i),
-                        "auth_hint": classify_auth(rpath, python_auth_ctx(lines, i)),
+                        "auth_hint": classify_auth(
+                            rpath,
+                            python_auth_ctx(lines, i, source, code_only_source, line_offsets),
+                        ),
                     }
                 )
                 continue
