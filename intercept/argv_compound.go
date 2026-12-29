@@ -607,6 +607,9 @@ func callMatchesArgv(w *argvWalk, argv []callWord, depth int) bool {
 	case prog == "sg":
 		return sgMatchesArgv(w, rest, depth)
 
+	case prog == "capsh":
+		return capshMatchesArgv(w, rest, depth)
+
 	case prog == "tmux":
 		return tmuxMatchesArgv(w, rest, depth)
 
@@ -661,6 +664,19 @@ func callMatchesArgv(w *argvWalk, argv []callWord, depth int) bool {
 			// (e.g. `watch 'rm -rf /tmp/x'` or `watch echo ok \; rm -rf /`)
 			// must also be evaluated as a nested shell command.
 			if prog == "watch" && !watchUsesExec(rest[:len(rest)-len(next)]) {
+				payload, opaque := evalPayload(next)
+				if opaque {
+					w.possible = true
+				}
+				if nestedMatches(w, payload, depth) {
+					return true
+				}
+			}
+			// run0 --via-shell and run0 -i run the command through
+			// the target user's login shell, so a quoted or
+			// compound command is one shell command line rather
+			// than an argv, the same shape as watch without -x.
+			if prog == "run0" && run0UsesViaShell(rest[:len(rest)-len(next)]) {
 				payload, opaque := evalPayload(next)
 				if opaque {
 					w.possible = true
@@ -1255,6 +1271,52 @@ func sgMatchesArgv(w *argvWalk, args []callWord, depth int) bool {
 		}
 		if nestedMatches(w, payload, depth) {
 			return true
+		}
+	}
+	return false
+}
+
+// capshMatchesArgv handles capsh [options] -- [shell arguments], which
+// launches a shell (bash unless --shell names another) with the words
+// after the separator as its arguments, so a -c among them carries the
+// command line. Without the separator capsh runs no command: it prints
+// capability state or exits after applying its options.
+func capshMatchesArgv(w *argvWalk, args []callWord, depth int) bool {
+	payload, _, found, blocked := capshCommandPayload(args)
+	if blocked {
+		w.possible = true
+		return false
+	}
+	if !found {
+		return false
+	}
+	return nestedMatches(w, payload, depth)
+}
+
+// run0UsesViaShell reports whether the run0 options before the command
+// select the login-shell mode: --via-shell, or -i alone or in a bundle
+// of no-argument short options.
+func run0UsesViaShell(opts []callWord) bool {
+	spec := wrapperSpecs["run0"]
+	for _, word := range opts {
+		if !word.Literal {
+			continue
+		}
+		tok := word.Value
+		if tok == "--via-shell" {
+			return true
+		}
+		if strings.HasPrefix(tok, "--") || !strings.HasPrefix(tok, "-") {
+			continue
+		}
+		for j := 1; j < len(tok); j++ {
+			ch := tok[j]
+			if ch == 'i' {
+				return true
+			}
+			if strings.IndexByte(spec.shortNoArg, ch) < 0 {
+				break
+			}
 		}
 	}
 	return false
@@ -2649,6 +2711,52 @@ var wrapperSpecs = map[string]wrapperSpec{
 		shortNoArg: "aefqkhV",
 		shortArg:   "BEIOTmo",
 		longArg:    strSet("log-in", "log-out", "log-io", "log-timing", "logging-format", "echo", "output-limit"),
+	},
+	// valgrind, fakeroot and run0 run the rest of their argv as a
+	// command, the same shape as strace and sudo. Valgrind's valued
+	// options only take an attached value (--tool=memcheck), so they
+	// never consume the next word; a bare --tool leaves the next word
+	// as the program valgrind would reject the line for.
+	"valgrind": {
+		shortNoArg: "vqsd",
+		stopShort:  "h",
+		longNoArg:  strSet("verbose", "quiet", "stats"),
+		longOptVal: strSet("tool", "trace-children", "trace-children-skip", "child-silent-after-fork",
+			"vgdb", "vgdb-error", "vgdb-poll", "error-exitcode", "error-limit", "max-stackframe",
+			"main-stacksize", "run-libc-freeres", "demangle", "num-callers", "show-below-main",
+			"fullpath-after", "read-var-info", "fair-sched", "kernel-variant", "sim-hints",
+			"expensive-definedness-checks", "track-origins", "undef-value-errors", "partial-loads-ok",
+			"freelist-vol", "redzone-size", "aspace-minaddr", "valgrind-stacksize", "soname-synonyms",
+			"require-text-symbol", "extra-debuginfo-path", "debuginfod-enable", "input-fd",
+			"max-threads", "show-emwarns", "smc-check", "read-inline-info", "merge-recursive-frames",
+			"keep-debuginfo", "allow-mismatched-debuginfo", "alignment", "log-file", "log-fd",
+			"log-socket", "xml", "xml-file", "xml-fd", "suppressions", "gen-suppressions",
+			"leak-check", "leak-resolution", "show-reachable", "show-leak-kinds", "errors-for-leak-kinds",
+			"track-fds", "time-stamp", "trace-signals", "trace-syscalls",
+			"trace-fds", "trace-malloc", "trace-free", "trace-calloc", "trace-realloc", "trace-memalign",
+			"cache-sim", "branch-sim", "callgrind-out-file", "massif-out-file", "dhat-out-file"),
+		stopLong: strSet("help-debug"),
+	},
+	"fakeroot": {
+		shortNoArg: "u",
+		shortArg:   "lisb",
+		stopShort:  "hv",
+		longNoArg:  strSet("unknown-is-real"),
+		longArg:    strSet("lib", "faked", "fd-base"),
+	},
+	// run0 is systemd's sudo alternative. Its --via-shell and -i modes
+	// run the command through the target user's login shell instead;
+	// see runnerCommandReadings. The timestamp and validate modes run
+	// no command at all.
+	"run0": {
+		shortNoArg: "in",
+		shortArg:   "ugD",
+		stopShort:  "hkKvV",
+		longNoArg: strSet("via-shell", "empower", "slice-inherit", "pty", "pty-late", "pipe",
+			"same-root-dir", "no-ask-password", "non-interactive", "no-pager"),
+		longArg: strSet("unit", "property", "description", "slice", "user", "group", "nice",
+			"chdir", "setenv", "background", "shell-prompt-prefix", "lightweight", "area", "machine"),
+		stopLong: strSet("reset-timestamp", "remove-timestamp", "validate"),
 	},
 }
 
